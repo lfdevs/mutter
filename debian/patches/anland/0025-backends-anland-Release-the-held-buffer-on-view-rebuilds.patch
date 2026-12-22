@@ -1,0 +1,76 @@
+From: hjlee213 <220999771+hjlee213@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:40:00 +0900
+Subject: backends/anland: Release the held buffer on view rebuilds
+
+A display refresh or monitor configuration change rebuilds the stage view
+on the same consumer connection. deactivate_consumer() forgets a buffer
+whose buffer-ready event was already read, but the consumer still waits
+for a reply to it and does not select another one, so no buffer-ready
+event ever arrives.
+
+Without idle rendering the consumer's 5 second watchdog reconnects.
+With negotiated idle rendering that watchdog is off, and the display
+stays black or frozen until the consumer app is reopened.
+
+Send FENCE_MSG_ABORTED for the held buffer before such a rebuild so the
+consumer selects a new one. Also keep the negotiated idle state, because
+the consumer announces its capabilities only once per connection.
+---
+--- a/src/backends/anland/meta-backend-anland.c	2026-12-22 11:30:48.094746983 +0900
++++ b/src/backends/anland/meta-backend-anland.c	2026-12-22 11:35:30.454746875 +0900
+@@ -581,6 +581,29 @@
+   inhibit_frame_clock (backend);
+ }
+ 
++/* Deactivate for a stage view rebuild which the consumer connection outlives. */
++static void
++suspend_consumer (MetaBackendAnland *backend)
++{
++  gboolean idle_rendering;
++
++  /* If we hold a buffer whose buffer-ready event was already consumed, hand it
++   * back: the consumer waits for a reply before it selects another buffer, and
++   * once idle rendering is negotiated it has no watchdog to recover from a
++   * missing one.
++   */
++  if (backend->buffer_ready_pending)
++    meta_anland_transport_abort_frame (backend->transport);
++
++  /* Capabilities are only announced once per connection, so keep the
++   * negotiated state. If aborting the frame dropped the connection, the
++   * fallback callback has already reset it.
++   */
++  idle_rendering = backend->idle_rendering;
++  deactivate_consumer (backend);
++  backend->idle_rendering = idle_rendering;
++}
++
+ static gboolean
+ on_stage_view_present (ClutterStageView *stage_view,
+                        ClutterFrame     *frame,
+@@ -954,7 +977,6 @@
+   backend->current_buffer = -1;
+   backend->buffer_ready_pending = FALSE;
+   inhibit_frame_clock (backend);
+-  backend->idle_rendering = FALSE;
+   clutter_stage_view_set_present_func (CLUTTER_STAGE_VIEW (backend->stage_view),
+                                        on_stage_view_present, backend);
+   {
+@@ -1025,7 +1047,7 @@
+     return;
+ 
+   backend->screen_info.refresh = refresh_mhz;
+-  deactivate_consumer (backend);
++  suspend_consumer (backend);
+   if (!update_virtual_monitor (backend, NULL))
+     {
+       clear_transport (backend);
+@@ -1119,7 +1141,7 @@
+   gboolean had_stage_view = backend_anland->stage_view != NULL;
+ 
+   if (backend_anland->consumer_active)
+-    deactivate_consumer (backend_anland);
++    suspend_consumer (backend_anland);
+   release_stage_view (backend_anland);
+ 
+   parent_class->update_stage (backend);

@@ -1,0 +1,227 @@
+From: hjlee213 <220999771+hjlee213@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:08:58 +0900
+Subject: backends/anland: Render only on stage damage
+
+Anland unconditionally queued a full-stage redraw on every buffer-ready
+event, so each selected buffer was repainted on every VSync even when
+the desktop was completely static.
+
+Track per-buffer staleness with buffer_dirty[MAX_BUFS] (initialized to
+TRUE on activation) and hook ClutterStage::prepare-frame (after layout
+and Wayland commits have queued any real stage damage) together with
+ClutterStage::skipped-paint:
+
+- If Clutter queued real scene damage in prepare-frame, mark every other
+  ring buffer dirty and promote the paint to an unclipped full-stage
+  redraw so all imported dma-bufs stay faithfully in sync without
+  partial-clip artifacts on offscreen framebuffers.
+- If there is no new scene damage but the selected buffer is still dirty,
+  queue a full catch-up redraw for it without marking other buffers dirty.
+- If neither scene damage nor catch-up applies, let Clutter skip GPU
+  painting and acknowledge the unchanged buffer from skipped-paint with
+  no GPU work, then re-inhibit the frame clock until the next buffer-ready
+  event.
+
+Export clutter_stage_view_has_redraw_clip() for the backend.
+---
+ clutter/clutter/clutter-stage-view-private.h |   1 +
+ src/backends/anland/meta-backend-anland.c    | 116 ++++++++++++++++++-
+ 2 files changed, 114 insertions(+), 3 deletions(-)
+
+diff --git a/clutter/clutter/clutter-stage-view-private.h b/clutter/clutter/clutter-stage-view-private.h
+index 246bb5a..bb6976b 100644
+--- a/clutter/clutter/clutter-stage-view-private.h
++++ b/clutter/clutter/clutter-stage-view-private.h
+@@ -71,6 +71,7 @@ void clutter_stage_view_add_redraw_clip (ClutterStageView   *view,
+ 
+ gboolean clutter_stage_view_has_full_redraw_clip (ClutterStageView *view);
+ 
++CLUTTER_EXPORT
+ gboolean clutter_stage_view_has_redraw_clip (ClutterStageView *view);
+ 
+ CLUTTER_EXPORT
+diff --git a/src/backends/anland/meta-backend-anland.c b/src/backends/anland/meta-backend-anland.c
+index ac7d0aa..c0f9621 100644
+--- a/src/backends/anland/meta-backend-anland.c
++++ b/src/backends/anland/meta-backend-anland.c
+@@ -60,11 +60,15 @@ struct _MetaBackendAnland
+   MetaStageView *stage_view;
+   CoglFramebuffer *placeholder_framebuffer;
+   CoglFramebuffer *buffer_framebuffers[MAX_BUFS];
++  gboolean buffer_dirty[MAX_BUFS];
+   int current_buffer;
+   gboolean consumer_active;
+   gboolean frame_clock_inhibited;
+   gboolean frame_pending;
++  gboolean buffer_ready_pending;
+   gboolean warned_sync_fallback;
++  gulong prepare_frame_handler_id;
++  gulong skipped_paint_handler_id;
+   int64_t pending_global_frame_counter;
+   int64_t pending_view_frame_counter;
+   unsigned int presentation_sequence;
+@@ -529,6 +533,22 @@ deactivate_consumer (MetaBackendAnland *backend)
+       g_clear_pointer (&backend->buffer_ready_source, g_source_unref);
+     }
+ 
++  if (backend->prepare_frame_handler_id || backend->skipped_paint_handler_id)
++    {
++      ClutterActor *stage = meta_backend_get_stage (META_BACKEND (backend));
++
++      if (stage)
++        {
++          g_clear_signal_handler (&backend->prepare_frame_handler_id, stage);
++          g_clear_signal_handler (&backend->skipped_paint_handler_id, stage);
++        }
++      else
++        {
++          backend->prepare_frame_handler_id = 0;
++          backend->skipped_paint_handler_id = 0;
++        }
++    }
++
+   if (backend->stage_view)
+     {
+       clutter_stage_view_set_present_func (
+@@ -547,11 +567,15 @@ deactivate_consumer (MetaBackendAnland *backend)
+     }
+ 
+   for (int i = 0; i < MAX_BUFS; i++)
+-    g_clear_object (&backend->buffer_framebuffers[i]);
++    {
++      g_clear_object (&backend->buffer_framebuffers[i]);
++      backend->buffer_dirty[i] = FALSE;
++    }
+ 
+   backend->consumer_active = FALSE;
+   backend->current_buffer = -1;
+   backend->frame_pending = FALSE;
++  backend->buffer_ready_pending = FALSE;
+   inhibit_frame_clock (backend);
+ }
+ 
+@@ -570,6 +594,18 @@ on_stage_view_present (ClutterStageView *stage_view,
+       meta_anland_transport_is_fallback (backend->transport))
+     return FALSE;
+ 
++  backend->buffer_ready_pending = FALSE;
++
++  if (clutter_stage_view_has_redraw_clip (stage_view))
++    {
++      for (int i = 0; i < MAX_BUFS; i++)
++        backend->buffer_dirty[i] = TRUE;
++    }
++  else if (backend->current_buffer >= 0 && backend->current_buffer < MAX_BUFS)
++    {
++      backend->buffer_dirty[backend->current_buffer] = FALSE;
++    }
++
+   framebuffer = clutter_stage_view_get_onscreen (stage_view);
+   cogl_context = cogl_framebuffer_get_context (framebuffer);
+   cogl_framebuffer_flush (framebuffer);
+@@ -601,6 +637,68 @@ on_stage_view_present (ClutterStageView *stage_view,
+   return TRUE;
+ }
+ 
++static void
++on_stage_prepare_frame (ClutterStage     *stage,
++                        ClutterStageView *stage_view,
++                        ClutterFrame     *frame,
++                        gpointer          user_data)
++{
++  MetaBackendAnland *backend = user_data;
++
++  if (!backend->consumer_active || !backend->transport ||
++      meta_anland_transport_is_fallback (backend->transport) ||
++      !backend->buffer_ready_pending ||
++      stage_view != CLUTTER_STAGE_VIEW (backend->stage_view) ||
++      backend->current_buffer < 0 || backend->current_buffer >= MAX_BUFS)
++    return;
++
++  if (clutter_stage_view_has_redraw_clip (stage_view))
++    {
++      /* Real scene damage occurred: mark every other ring buffer stale and
++       * promote this paint to an unclipped full-stage redraw so all imported
++       * dma-bufs stay faithfully in sync without partial-clip artifacts.
++       */
++      for (int i = 0; i < MAX_BUFS; i++)
++        {
++          if (i != backend->current_buffer)
++            backend->buffer_dirty[i] = TRUE;
++        }
++
++      clutter_stage_view_add_redraw_clip (stage_view, NULL);
++    }
++  else if (backend->buffer_dirty[backend->current_buffer])
++    {
++      /* Catch-up paint for a buffer that missed an earlier scene change.
++       * Other buffers are already up to date, so leave their flags alone.
++       */
++      clutter_stage_view_add_redraw_clip (stage_view, NULL);
++    }
++}
++
++static void
++on_stage_skipped_paint (ClutterStage     *stage,
++                        ClutterStageView *stage_view,
++                        ClutterFrame     *frame,
++                        gpointer          user_data)
++{
++  MetaBackendAnland *backend = user_data;
++
++  if (!backend->consumer_active || !backend->transport ||
++      meta_anland_transport_is_fallback (backend->transport) ||
++      !backend->buffer_ready_pending ||
++      stage_view != CLUTTER_STAGE_VIEW (backend->stage_view))
++    return;
++
++  /* Neither scene damage nor buffer catch-up needed a paint. Acknowledge the
++   * unchanged buffer without GPU work and pause the frame clock until the
++   * next consumer buffer-ready event.
++   */
++  backend->buffer_ready_pending = FALSE;
++  meta_anland_transport_set_render_fence (backend->transport, -1);
++  if (meta_anland_transport_notify_frame_done (backend->transport))
++    inhibit_frame_clock (backend);
++}
++
+ static gboolean
+ input_source_prepare (gpointer user_data)
+ {
+@@ -701,8 +799,7 @@ buffer_ready_source_dispatch (gpointer user_data)
+       backend->current_buffer = selected_buffer;
+     }
+ 
+-  clutter_stage_view_add_redraw_clip (CLUTTER_STAGE_VIEW (backend->stage_view),
+-                                      NULL);
++  backend->buffer_ready_pending = TRUE;
+   uninhibit_frame_clock (backend);
+   clutter_stage_view_schedule_update_now (CLUTTER_STAGE_VIEW (backend->stage_view));
+   return G_SOURCE_CONTINUE;
+@@ -818,10 +915,23 @@ activate_consumer (MetaBackendAnland *backend)
+     backend->buffer_framebuffers[i] = framebuffers[i];
+   backend->consumer_active = TRUE;
+   meta_anland_clipboard_set_transport (backend->clipboard, backend->transport);
++  for (int i = 0; i < MAX_BUFS; i++)
++    backend->buffer_dirty[i] = TRUE;
+   backend->current_buffer = -1;
++  backend->buffer_ready_pending = FALSE;
+   inhibit_frame_clock (backend);
+   clutter_stage_view_set_present_func (CLUTTER_STAGE_VIEW (backend->stage_view),
+                                        on_stage_view_present, backend);
++  {
++    ClutterActor *stage = meta_backend_get_stage (META_BACKEND (backend));
++
++    backend->prepare_frame_handler_id =
++      g_signal_connect_after (stage, "prepare-frame",
++                              G_CALLBACK (on_stage_prepare_frame), backend);
++    backend->skipped_paint_handler_id =
++      g_signal_connect (stage, "skipped-paint",
++                        G_CALLBACK (on_stage_skipped_paint), backend);
++  }
+   backend->buffer_ready_source = meta_create_fd_source (
+     buffer_ready_source_fd, "[mutter] Anland buffer ready",
+     buffer_ready_source_prepare, buffer_ready_source_dispatch, backend, NULL);
+-- 
+2.56.1
+

@@ -1,0 +1,238 @@
+From: hjlee213 <220999771+hjlee213@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:08:58 +0900
+Subject: backends/anland: Support negotiated idle rendering
+
+Let the consumer negotiate idle rendering. When it advertises
+ANLAND_FEATURE_IDLE_RENDERING in an INPUT_TYPE_CAPABILITIES event, the
+producer confirms with FENCE_MSG_IDLE_CAPABLE. From then on, a clean
+buffer is held with the frame clock uninhibited instead of scheduling an
+immediate tick and acknowledging it from skipped-paint. Any pending or
+future Clutter stage update paints into the held buffer and sends
+FENCE_MSG_RENDERED from on_stage_view_present(). Consumers that do not
+advertise the feature keep the legacy skipped-paint acknowledge path.
+
+The fence response is factored into send_fence_response(). A
+FENCE_MSG_IDLE_CAPABLE reply keeps a pending render fence queued for the
+next RENDERED, while RENDERED and FENCE_MSG_ABORTED drop it.
+meta_anland_transport_abort_frame() is added for protocol parity.
+---
+ src/backends/anland/meta-backend-anland.c     | 37 ++++++++++++++++++-
+ .../anland/vendor/meta-anland-protocol.h      | 11 ++++++
+ .../anland/vendor/meta-anland-transport.c     | 35 +++++++++++++++---
+ .../anland/vendor/meta-anland-transport.h     |  3 ++
+ 4 files changed, 80 insertions(+), 6 deletions(-)
+
+diff --git a/src/backends/anland/meta-backend-anland.c b/src/backends/anland/meta-backend-anland.c
+index c0f9621..be21767 100644
+--- a/src/backends/anland/meta-backend-anland.c
++++ b/src/backends/anland/meta-backend-anland.c
+@@ -67,6 +67,7 @@ struct _MetaBackendAnland
+   gboolean frame_pending;
+   gboolean buffer_ready_pending;
+   gboolean warned_sync_fallback;
++  gboolean idle_rendering;
+   gulong prepare_frame_handler_id;
+   gulong skipped_paint_handler_id;
+   int64_t pending_global_frame_counter;
+@@ -576,6 +577,7 @@ deactivate_consumer (MetaBackendAnland *backend)
+   backend->current_buffer = -1;
+   backend->frame_pending = FALSE;
+   backend->buffer_ready_pending = FALSE;
++  backend->idle_rendering = FALSE;
+   inhibit_frame_clock (backend);
+ }
+ 
+@@ -689,6 +691,12 @@ on_stage_skipped_paint (ClutterStage     *stage,
+       stage_view != CLUTTER_STAGE_VIEW (backend->stage_view))
+     return;
+ 
++  /* In negotiated idle mode, keep holding the buffer and leave the frame
++   * clock uninhibited so the next damaged frame paints and sends RENDERED.
++   */
++  if (backend->idle_rendering)
++    return;
++
+   /* Neither scene damage nor buffer catch-up needed a paint. Acknowledge the
+    * unchanged buffer without GPU work and pause the frame clock until the
+    * next consumer buffer-ready event.
+@@ -721,6 +729,24 @@ input_source_dispatch (gpointer user_data)
+     {
+       MetaAnlandInputEventResult input_result;
+ 
++      if (event.type == INPUT_TYPE_CAPABILITIES)
++        {
++          if (!backend->idle_rendering &&
++              (event.capabilities.features & ANLAND_FEATURE_IDLE_RENDERING))
++            {
++              if (!meta_anland_transport_confirm_idle_rendering (
++                    backend->transport))
++                {
++                  meta_anland_transport_enter_fallback (backend->transport);
++                  return G_SOURCE_REMOVE;
++                }
++
++              backend->idle_rendering = TRUE;
++            }
++
++          continue;
++        }
++
+       input_result = meta_anland_input_handle_event (backend->input,
+                                                       backend->transport,
+                                                       &event,
+@@ -768,6 +794,7 @@ buffer_ready_source_dispatch (gpointer user_data)
+   eventfd_t count;
+   int buffer_ready_fd;
+   int selected_buffer;
++  gboolean needs_redraw;
+ 
+   if (!backend->consumer_active || !backend->transport ||
+       meta_anland_transport_is_fallback (backend->transport))
+@@ -800,8 +827,15 @@ buffer_ready_source_dispatch (gpointer user_data)
+     }
+ 
+   backend->buffer_ready_pending = TRUE;
++  needs_redraw =
++    backend->buffer_dirty[selected_buffer] ||
++    clutter_stage_view_has_redraw_clip (
++      CLUTTER_STAGE_VIEW (backend->stage_view));
++
+   uninhibit_frame_clock (backend);
+-  clutter_stage_view_schedule_update_now (CLUTTER_STAGE_VIEW (backend->stage_view));
++  if (needs_redraw || !backend->idle_rendering)
++    clutter_stage_view_schedule_update_now (
++      CLUTTER_STAGE_VIEW (backend->stage_view));
+   return G_SOURCE_CONTINUE;
+ }
+ 
+@@ -920,6 +954,7 @@ activate_consumer (MetaBackendAnland *backend)
+   backend->current_buffer = -1;
+   backend->buffer_ready_pending = FALSE;
+   inhibit_frame_clock (backend);
++  backend->idle_rendering = FALSE;
+   clutter_stage_view_set_present_func (CLUTTER_STAGE_VIEW (backend->stage_view),
+                                        on_stage_view_present, backend);
+   {
+diff --git a/src/backends/anland/vendor/meta-anland-protocol.h b/src/backends/anland/vendor/meta-anland-protocol.h
+index 804385f..c98334b 100644
+--- a/src/backends/anland/vendor/meta-anland-protocol.h
++++ b/src/backends/anland/vendor/meta-anland-protocol.h
+@@ -17,6 +17,10 @@
+ #define DATA_MSG_INPUT_EXTEND_FDS 104
+ #define DATA_MSG_BUFS_READY 200
+ 
++#define FENCE_MSG_RENDERED 0
++#define FENCE_MSG_ABORTED 1
++#define FENCE_MSG_IDLE_CAPABLE 2
++
+ #define MAX_BUFS 8
+ 
+ struct ctrl_msg
+@@ -62,6 +66,9 @@ struct buf_info
+ #define INPUT_TYPE_TEXT_INPUT 9
+ #define INPUT_TYPE_ACTION 10
+ #define INPUT_TYPE_RESOURCE 11
++#define INPUT_TYPE_CAPABILITIES 12
++
++#define ANLAND_FEATURE_IDLE_RENDERING (1u << 0)
+ 
+ #define SERVICE_TYPE_CAMERA 1
+ 
+@@ -130,6 +137,10 @@ struct InputEvent
+       uint32_t fdnum;
+     } resource;
+     struct
++    {
++      uint32_t features;
++    } capabilities;
++    struct
+     {
+       uint32_t padding[4];
+     };
+diff --git a/src/backends/anland/vendor/meta-anland-transport.c b/src/backends/anland/vendor/meta-anland-transport.c
+index b987eb2..ea4577a 100644
+--- a/src/backends/anland/vendor/meta-anland-transport.c
++++ b/src/backends/anland/vendor/meta-anland-transport.c
+@@ -526,12 +526,13 @@ meta_anland_transport_set_render_fence (MetaAnlandTransport *transport,
+   transport->pending_render_fence_fd = fence_fd;
+ }
+ 
+-bool
+-meta_anland_transport_notify_frame_done (MetaAnlandTransport *transport)
++static bool
++send_fence_response (MetaAnlandTransport *transport,
++                     uint8_t              response)
+ {
+   struct iovec iov;
+   struct msghdr message = { 0 };
+-  char byte = 0;
++  uint8_t byte = response;
+   union
+   {
+     char bytes[CMSG_SPACE (sizeof (int))];
+@@ -553,7 +554,8 @@ meta_anland_transport_notify_frame_done (MetaAnlandTransport *transport)
+   iov.iov_len = sizeof (byte);
+   message.msg_iov = &iov;
+   message.msg_iovlen = 1;
+-  if (transport->pending_render_fence_fd >= 0)
++  if (response == FENCE_MSG_RENDERED &&
++      transport->pending_render_fence_fd >= 0)
+     {
+       struct cmsghdr *cmsg;
+ 
+@@ -571,7 +573,12 @@ meta_anland_transport_notify_frame_done (MetaAnlandTransport *transport)
+     n = sendmsg (transport->fence_fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+   while (n < 0 && errno == EINTR);
+ 
+-  if (transport->pending_render_fence_fd >= 0)
++  /* RENDERED hands the fence to the consumer and ABORTED drops it.
++   * IDLE_CAPABLE is only a capability reply, so the fence stays queued for
++   * the next RENDERED.
++   */
++  if (response != FENCE_MSG_IDLE_CAPABLE &&
++      transport->pending_render_fence_fd >= 0)
+     {
+       close (transport->pending_render_fence_fd);
+       transport->pending_render_fence_fd = -1;
+@@ -584,6 +591,24 @@ meta_anland_transport_notify_frame_done (MetaAnlandTransport *transport)
+   return false;
+ }
+ 
++bool
++meta_anland_transport_notify_frame_done (MetaAnlandTransport *transport)
++{
++  return send_fence_response (transport, FENCE_MSG_RENDERED);
++}
++
++bool
++meta_anland_transport_abort_frame (MetaAnlandTransport *transport)
++{
++  return send_fence_response (transport, FENCE_MSG_ABORTED);
++}
++
++bool
++meta_anland_transport_confirm_idle_rendering (MetaAnlandTransport *transport)
++{
++  return send_fence_response (transport, FENCE_MSG_IDLE_CAPABLE);
++}
++
+ int
+ meta_anland_transport_poll_input_event (MetaAnlandTransport *transport,
+                                         struct InputEvent    *event,
+diff --git a/src/backends/anland/vendor/meta-anland-transport.h b/src/backends/anland/vendor/meta-anland-transport.h
+index 248da61..93aca98 100644
+--- a/src/backends/anland/vendor/meta-anland-transport.h
++++ b/src/backends/anland/vendor/meta-anland-transport.h
+@@ -49,6 +49,9 @@ bool meta_anland_transport_get_buffer_info (MetaAnlandTransport *transport,
+ void meta_anland_transport_set_render_fence (MetaAnlandTransport *transport,
+                                              int                   fence_fd);
+ bool meta_anland_transport_notify_frame_done (MetaAnlandTransport *transport);
++bool meta_anland_transport_abort_frame (MetaAnlandTransport *transport);
++bool meta_anland_transport_confirm_idle_rendering (
++  MetaAnlandTransport *transport);
+ 
+ int meta_anland_transport_poll_input_event (MetaAnlandTransport *transport,
+                                             struct InputEvent    *event,
+-- 
+2.56.1
+

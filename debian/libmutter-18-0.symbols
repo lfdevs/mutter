@@ -2042,6 +2042,7 @@ libmutter-clutter-18.so.0 libmutter-18-0 #MINVER#
  clutter_stage_view_get_scale@Base 43.0
  clutter_stage_view_get_transform@Base 47.0
  clutter_stage_view_get_type@Base 43.0
+ clutter_stage_view_has_redraw_clip@Base 50.1
  clutter_stage_view_has_shadowfb@Base 43.0
  clutter_stage_view_notify_presented@Base 43.0
  clutter_stage_view_notify_ready@Base 43.0
