@@ -43,3 +43,4 @@ anland/0017-core-Continue-X11-initialization-without-Anland-session-services.pat
 anland/0018-backends-anland-Terminate-text-payloads-before-injection.patch
 anland/0019-backends-anland-Prefer-consumer-clipboard-on-reconnect.patch
 anland/0020-wayland-Update-activation-environment-after-session-initialization.patch
+anland/0024-window-actor-x11-Do-not-trust-client-opaque-region.patch
